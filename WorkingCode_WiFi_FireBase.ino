@@ -7,8 +7,10 @@
 // ========== WIFI ==========
 const char* ssid = "YOUR_WIFI_NAME";
 const char* password = "YOUR_WIFI_PASSWORD";
+
 // ========== DEVICE ==========
-#define DEVICE_ID 2
+// Change DEVICE_ID to 1/2/3/4 as you connect the microcontrollers
+#define DEVICE_ID 1 
 
 // ========== SENSOR ==========
 #define TRIG_PIN 5
