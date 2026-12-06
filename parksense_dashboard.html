@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ParkSense | Live Parking Dashboard</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0b1220; --panel: #121d30; --panel2: #17243a;
+  --text: #edf3ff; --muted: #9aabc4; --line: #263750;
+  --green: #36d399; --red: #fb7185; --amber: #fbbf24; --blue: #72a7ff;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; padding: 28px;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+  background: radial-gradient(circle at top right, #15294a 0, var(--bg) 42%);
+  color: var(--text);
+}
+.wrap { max-width: 1100px; margin: auto; }
+header { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:28px; }
+.brand { display:flex; align-items:center; gap:14px; }
+.logo { width:48px; height:48px; display:grid; place-items:center; border-radius:15px; background:#1b3557; font-size:25px; }
+h1 { margin:0; font-size:clamp(23px, 4vw, 32px); letter-spacing:-.7px; }
+.subtitle { color:var(--muted); margin-top:5px; font-size:14px; }
+.connection { display:flex; align-items:center; gap:8px; border:1px solid var(--line); background:#101b2c; padding:9px 13px; border-radius:999px; color:var(--muted); font-size:13px; white-space:nowrap; }
+.dot { width:8px; height:8px; border-radius:50%; background:var(--amber); }
+.dot.ok { background:var(--green); box-shadow:0 0 10px #36d39966; }
+.dot.bad { background:var(--red); }
+.stats { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin-bottom:22px; }
+.stat, .slot, .footer { background:linear-gradient(145deg,var(--panel),#101a2b); border:1px solid var(--line); border-radius:18px; }
+.stat { padding:18px 20px; }
+.stat-label { color:var(--muted); font-size:13px; }
+.stat-value { font-size:30px; font-weight:750; margin-top:8px; letter-spacing:-1px; }
+.stat-note { color:var(--muted); font-size:12px; margin-top:3px; }
+.section-head { display:flex; justify-content:space-between; align-items:end; gap:12px; margin:25px 0 13px; }
+h2 { font-size:18px; margin:0; }
+.small { color:var(--muted); font-size:12px; }
+.slots { display:grid; grid-template-columns:repeat(2,1fr); gap:15px; }
+.slot { padding:20px; min-height:180px; position:relative; overflow:hidden; }
+.slot:after { content:""; position:absolute; width:120px; height:120px; border-radius:50%; right:-45px; top:-48px; background:#ffffff08; }
+.slot-top { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+.slot-name { font-weight:700; font-size:17px; }
+.pill { font-size:11px; font-weight:750; letter-spacing:.5px; padding:6px 9px; border-radius:999px; background:#27344a; color:var(--muted); }
+.pill.available { color:var(--green); background:#12382f; }
+.pill.occupied { color:var(--red); background:#3b202c; }
+.pill.unknown { color:var(--amber); background:#3b321c; }
+.reading { display:flex; align-items:baseline; gap:7px; margin-top:22px; }
+.distance { font-size:37px; font-weight:750; letter-spacing:-1.5px; }
+.unit { color:var(--muted); font-size:14px; }
+.meta { display:flex; justify-content:space-between; gap:10px; margin-top:15px; color:var(--muted); font-size:12px; }
+.meta strong { color:var(--text); font-weight:600; }
+.footer { margin-top:18px; padding:15px 18px; display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; color:var(--muted); font-size:12px; }
+.error { color:var(--red); }
+@media (max-width:650px) {
+ body { padding:18px 13px; }
+ header { align-items:flex-start; flex-direction:column; }
+ .stats { gap:9px; }
+ .stat { padding:14px 12px; }
+ .stat-value { font-size:25px; }
+ .slots { grid-template-columns:1fr; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">🅿️</div>
+      <div>
+        <h1>ParkSense</h1>
+        <div class="subtitle">Live Smart Parking Monitor</div>
+      </div>
+    </div>
+    <div class="connection"><span class="dot" id="connectionDot"></span><span id="connectionText">Connecting to Firebase…</span></div>
+  </header>
+
+  <section class="stats">
+    <div class="stat">
+      <div class="stat-label">Total parking slots</div>
+      <div class="stat-value">4</div>
+      <div class="stat-note">ESP32 sensor nodes</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Available slots</div>
+      <div class="stat-value" id="availableCount">—</div>
+      <div class="stat-note">Ready for parking</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">Occupied slots</div>
+      <div class="stat-value" id="occupiedCount">—</div>
+      <div class="stat-note">Vehicle detected</div>
+    </div>
+  </section>
+
+  <div class="section-head">
+    <div><h2>Parking occupancy</h2><div class="small">Live readings from all four ESP32 devices</div></div>
+    <div class="small">Refreshes every 2 seconds</div>
+  </div>
+
+  <section class="slots" id="slots">
+    <article class="slot"><div class="slot-name">Parking Slot 1</div><div class="small">Waiting for Firebase data…</div></article>
+    <article class="slot"><div class="slot-name">Parking Slot 2</div><div class="small">Waiting for Firebase data…</div></article>
+    <article class="slot"><div class="slot-name">Parking Slot 3</div><div class="small">Waiting for Firebase data…</div></article>
+    <article class="slot"><div class="slot-name">Parking Slot 4</div><div class="small">Waiting for Firebase data…</div></article>
+  </section>
+
+  <div class="footer">
+    <span id="lastRefresh">Last dashboard check: —</span>
+    <span id="errorText">Firebase connection pending</span>
+  </div>
+</div>
+
+<script>
+const DATABASE_URL = "https://parksense-iot-cmt0515-default-rtdb.asia-southeast1.firebasedatabase.app";
+const REFRESH_MS = 2000;
+const lastSeen = {};
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({
+    "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+  })[c]);
+}
+
+function renderSlot(n, data) {
+  const status = String(data?.status || "UNKNOWN").toUpperCase();
+  const validStatus = ["AVAILABLE", "OCCUPIED"].includes(status) ? status : "UNKNOWN";
+  const pillClass = validStatus.toLowerCase();
+  const distance = (typeof data?.distance === "number")
+    ? data.distance.toFixed(1) : "—";
+  const online = data?.online === true;
+  const deviceLabel = online ? "Device reports online" : "Device reports offline";
+  const updated = lastSeen[n] ? new Date(lastSeen[n]).toLocaleTimeString() : "Not received yet";
+  return `
+    <article class="slot">
+      <div class="slot-top">
+        <div class="slot-name">Parking Slot ${n}</div>
+        <span class="pill ${pillClass}">${escapeHtml(validStatus)}</span>
+      </div>
+      <div class="reading">
+        <div class="distance">${distance}</div><div class="unit">cm</div>
+      </div>
+      <div class="meta">
+        <span>${escapeHtml(deviceLabel)}</span>
+        <span>ESP32 ${n}</span>
+      </div>
+      <div class="meta">
+        <span>Last changed data seen</span>
+        <strong>${escapeHtml(updated)}</strong>
+      </div>
+    </article>`;
+}
+
+async function refreshDashboard() {
+  const dot = document.getElementById("connectionDot");
+  const connectionText = document.getElementById("connectionText");
+  const errorText = document.getElementById("errorText");
+  try {
+    const response = await fetch(`${DATABASE_URL}/devices.json`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`Firebase returned HTTP ${response.status}`);
+    const devices = await response.json() || {};
+    let available = 0, occupied = 0;
+    const cards = [];
+    for (let n = 1; n <= 4; n++) {
+      const data = devices[`device${n}`] || null;
+      if (data) {
+        const signature = JSON.stringify(data);
+        if (lastSeen[n + "_signature"] !== signature) {
+          lastSeen[n] = Date.now();
+          lastSeen[n + "_signature"] = signature;
+        }
+        const status = String(data.status || "").toUpperCase();
+        if (status === "AVAILABLE") available++;
+        if (status === "OCCUPIED") occupied++;
+      }
+      cards.push(renderSlot(n, data));
+    }
+    document.getElementById("slots").innerHTML = cards.join("");
+    document.getElementById("availableCount").textContent = available;
+    document.getElementById("occupiedCount").textContent = occupied;
+    dot.className = "dot ok";
+    connectionText.textContent = "Firebase connected";
+    errorText.textContent = "Data loaded successfully";
+    errorText.className = "";
+    document.getElementById("lastRefresh").textContent =
+      "Last dashboard check: " + new Date().toLocaleTimeString();
+  } catch (error) {
+    dot.className = "dot bad";
+    connectionText.textContent = "Firebase unavailable";
+    errorText.textContent = error.message;
+    errorText.className = "error";
+  }
+}
+refreshDashboard();
+setInterval(refreshDashboard, REFRESH_MS);
+</script>
+</body>
+</html>
