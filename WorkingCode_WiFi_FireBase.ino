@@ -5,9 +5,8 @@
 #include <time.h>
 
 // ========== WIFI ==========
-const char* ssid = "ChAnDaNi";
-const char* password = "zxca1044";
-
+const char* ssid = "YOUR_WIFI_NAME";
+const char* password = "YOUR_WIFI_PASSWORD";
 // ========== DEVICE ==========
 #define DEVICE_ID 2
 
