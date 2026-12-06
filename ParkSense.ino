@@ -1,160 +1,326 @@
-/* ParkSense single-slot ESP32 node
-   Configure DEVICE_ID (1..4) and Wi-Fi credentials on each board.
-   HC-SR04: TRIG GPIO5, ECHO GPIO18 via 1k/2k divider.
-   Actuation assumption: GPIO2 status LED, GPIO4 buzzer (external; active HIGH).
-   Compact embedded classifier is rule-based TinyML-style inference, NOT a trained model.
-*/
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <time.h>
 
-#define DEVICE_ID 1                  // change to 2, 3, or 4 on other boards
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-const char* DATABASE_URL = "https://parksense-iot-cmt0515-default-rtdb.asia-southeast1.firebasedatabase.app";
+// ========== WIFI ==========
+const char* ssid = "YOUR_WIFI_NAME";
+const char* password = "YOUR_WIFI_PASSWORD";
 
-const int TRIG_PIN = 5;
-const int ECHO_PIN = 18;
-const int STATUS_LED_PIN = 2;         // verify LED availability on your ESP32 board
-const int BUZZER_PIN = 4;             // external active buzzer; remove if not installed
-const float OCCUPIED_THRESHOLD_CM = 100.0;
-const float AVAILABLE_THRESHOLD_CM = 110.0;
-const uint32_t OCCUPANCY_CONFIRM_MS = 30000;
-const uint32_t VACANCY_CONFIRM_MS = 10000;
-const uint32_t SENSOR_INTERVAL_MS = 1000;
-const uint32_t UPLOAD_INTERVAL_MS = 3000;
-const uint32_t WIFI_RETRY_INTERVAL_MS = 10000;
-const uint32_t PULSE_TIMEOUT_US = 30000;
-const int WINDOW_SIZE = 8;
+// ========== DEVICE ==========
+// Change DEVICE_ID to 1/2/3/4 as you connect the microcontrollers
+#define DEVICE_ID 1 
 
-float windowDist[WINDOW_SIZE];
-int windowCount = 0, windowIndex = 0;
-float latestDistance = -1;
-String mlDecision = "UNKNOWN";
-float mlConfidence = 0;
-String confirmedStatus = "AVAILABLE";
+// ========== SENSOR ==========
+#define TRIG_PIN 5
+#define ECHO_PIN 18
+
+// ========== THRESHOLDS ==========
+const float OCCUPIED_DISTANCE = 100.0;
+const float AVAILABLE_DISTANCE = 110.0;
+
+// ========== TIMING ==========
+const unsigned long OCCUPANCY_CONFIRM_MS = 30000;
+const unsigned long VACANCY_CONFIRM_MS = 10000;
+const unsigned long SENSOR_INTERVAL_MS = 1000;
+const unsigned long UPLOAD_INTERVAL_MS = 3000;
+const unsigned long WIFI_RECONNECT_MS = 10000;
+
+// ========== FIREBASE ==========
+String firebaseURL =
+"https://parksense-iot-cmt0515-default-rtdb.asia-southeast1.firebasedatabase.app/devices/device"
++ String(DEVICE_ID) + ".json";
+
+// ========== STATE ==========
+String parkingStatus = "AVAILABLE";
 String detectionState = "IDLE";
+
 bool confirmedOccupied = false;
-uint64_t sessionStartMs = 0;
-uint32_t pendingStartMs = 0;
-uint32_t lastSensorMs = 0, lastUploadMs = 0, lastWifiAttemptMs = 0;
-uint32_t lastActuationMs = 0;
 bool timeSynced = false;
 
-String uint64String(uint64_t value) { char buf[24]; snprintf(buf,sizeof(buf),"%llu",(unsigned long long)value); return String(buf); }
+unsigned long occupancyCandidateStart = 0;
+unsigned long vacancyCandidateStart = 0;
 
-uint64_t epochMs() {
-  time_t now = time(nullptr);
-  if (now < 1700000000) return 0;
-  return (uint64_t)now * 1000ULL;
-}
+unsigned long lastSensorRead = 0;
+unsigned long lastUpload = 0;
+unsigned long lastWiFiAttempt = 0;
 
-float readDistanceCm() {
-  digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
-  digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+float currentDistance = -1;
+
+long long sessionStart = 0;
+
+// ========== SENSOR ==========
+float getDistance() {
   digitalWrite(TRIG_PIN, LOW);
-  unsigned long duration = pulseIn(ECHO_PIN, HIGH, PULSE_TIMEOUT_US);
-  if (duration == 0) return -1;
-  float d = duration * 0.0343f / 2.0f;
-  if (d < 2.0f || d > 400.0f) return -1;
-  return d;
-}
+  delayMicroseconds(3);
 
-void addSample(float d) {
-  if (d < 0) return;
-  windowDist[windowIndex] = d;
-  windowIndex = (windowIndex + 1) % WINDOW_SIZE;
-  if (windowCount < WINDOW_SIZE) windowCount++;
-}
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
 
-// Embedded small-model inference: features = mean distance, standard deviation,
-// valid window fraction. Decision thresholds are hand-set for this prototype,
-// not trained/validated ML weights. Replace with a trained model after collecting data.
-void tinyInference() {
-  if (windowCount < 4) { mlDecision = "WARMING"; mlConfidence = 0; return; }
-  float mean = 0;
-  for (int i=0;i<windowCount;i++) mean += windowDist[i];
-  mean /= windowCount;
-  float variance = 0;
-  for (int i=0;i<windowCount;i++) variance += (windowDist[i]-mean)*(windowDist[i]-mean);
-  float sd = sqrtf(variance/windowCount);
-  float validFraction = (float)windowCount/WINDOW_SIZE;
-  // Simple compact classifier with stability confidence.
-  if (validFraction < 0.5f || sd > 25.0f) { mlDecision="UNCERTAIN"; mlConfidence=0.50; }
-  else if (mean <= OCCUPIED_THRESHOLD_CM) { mlDecision="OCCUPIED"; mlConfidence= min(0.99f, 0.70f + (OCCUPIED_THRESHOLD_CM-mean)/200.0f); }
-  else if (mean >= AVAILABLE_THRESHOLD_CM) { mlDecision="AVAILABLE"; mlConfidence= min(0.99f, 0.70f + (mean-AVAILABLE_THRESHOLD_CM)/200.0f); }
-  else { mlDecision="UNCERTAIN"; mlConfidence=0.50; }
-}
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
 
-void actuateTransition(bool occupied) {
-  digitalWrite(STATUS_LED_PIN, occupied ? HIGH : LOW);
-  // Short audible confirmation only on confirmed transitions (not continuous alarm).
-  digitalWrite(BUZZER_PIN, HIGH); delay(120); digitalWrite(BUZZER_PIN, LOW);
-  lastActuationMs = millis();
-}
-
-void evaluateState() {
-  if (mlDecision != "OCCUPIED" && mlDecision != "AVAILABLE") { detectionState="IDLE"; return; }
-  bool candidateOccupied = (mlDecision == "OCCUPIED");
-  if (candidateOccupied == confirmedOccupied) { detectionState="IDLE"; pendingStartMs=0; return; }
-  if (pendingStartMs == 0) pendingStartMs=millis();
-  detectionState="PENDING";
-  uint32_t required = candidateOccupied ? OCCUPANCY_CONFIRM_MS : VACANCY_CONFIRM_MS;
-  if (millis()-pendingStartMs >= required) {
-    confirmedOccupied=candidateOccupied;
-    confirmedStatus=confirmedOccupied ? "OCCUPIED" : "AVAILABLE";
-    detectionState="CONFIRMED";
-    if (confirmedOccupied) sessionStartMs=epochMs(); else sessionStartMs=0;
-    actuateTransition(confirmedOccupied);
-    pendingStartMs=0;
+  if (duration == 0) {
+    return -1;
   }
+
+  return duration * 0.0343 / 2.0;
 }
 
-void syncClock() {
+// ========== TIME ==========
+void syncTime() {
   configTime(0, 0, "pool.ntp.org", "time.google.com");
-  for (int i=0;i<10;i++) { if (epochMs()>0) { timeSynced=true; return; } delay(500); }
-  timeSynced=false;
-}
 
-void connectWifi() {
-  WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  lastWifiAttemptMs=millis();
-}
+  Serial.print("Syncing clock");
 
-void uploadFirebase() {
-  if (WiFi.status()!=WL_CONNECTED || epochMs()==0) return;
-  WiFiClientSecure client; client.setInsecure(); // prototype only; use certificate validation for production
-  HTTPClient https;
-  String url=String(DATABASE_URL)+"/devices/device"+String(DEVICE_ID)+".json";
-  if (!https.begin(client,url)) return;
-  https.addHeader("Content-Type","application/json");
-  uint64_t now=epochMs();
-  String payload="{\"device_id\":"+String(DEVICE_ID)+
-    ",\"distance\":"+(latestDistance<0?String("null"):String(latestDistance,1))+
-    ",\"status\":\""+confirmedStatus+"\",\"detection\":\""+detectionState+"\",\"confirmed_occupied\":"+(confirmedOccupied?"true":"false")+
-    ",\"online\":true,\"last_seen\":"+uint64String(now)+
-    ",\"session_start\":"+uint64String(confirmedOccupied?sessionStartMs:0)+
-    ",\"ml_label\":\""+mlDecision+"\",\"ml_confidence\":"+String(mlConfidence,2)+"}";
-  https.PUT(payload); https.end();
-}
+  time_t now = time(nullptr);
 
-void setup() {
-  Serial.begin(115200);
-  pinMode(TRIG_PIN,OUTPUT); pinMode(ECHO_PIN,INPUT);
-  pinMode(STATUS_LED_PIN,OUTPUT); pinMode(BUZZER_PIN,OUTPUT);
-  digitalWrite(STATUS_LED_PIN,LOW); digitalWrite(BUZZER_PIN,LOW);
-  connectWifi();
-}
+  int attempts = 0;
 
-void loop() {
-  uint32_t now=millis();
-  if (WiFi.status()!=WL_CONNECTED && now-lastWifiAttemptMs>=WIFI_RETRY_INTERVAL_MS) connectWifi();
-  if (WiFi.status()==WL_CONNECTED && !timeSynced) { syncClock(); }
-  if (now-lastSensorMs>=SENSOR_INTERVAL_MS) {
-    lastSensorMs=now; latestDistance=readDistanceCm(); addSample(latestDistance); tinyInference(); evaluateState();
-    Serial.printf("Slot %d | distance %.1f | ML %s %.2f | state %s | %s\n",DEVICE_ID,latestDistance,mlDecision.c_str(),mlConfidence,confirmedStatus.c_str(),detectionState.c_str());
+  while (now < 1700000000 && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    now = time(nullptr);
+    attempts++;
   }
-  if (now-lastUploadMs>=UPLOAD_INTERVAL_MS) { lastUploadMs=now; uploadFirebase(); }
-  delay(10);
+
+  if (now >= 1700000000) {
+    timeSynced = true;
+    Serial.println("\nClock synchronized!");
+  } else {
+    timeSynced = false;
+    Serial.println("\nClock sync failed.");
+  }
+}
+
+// ========== OCCUPANCY LOGIC ==========
+void processDistance(float distance) {
+
+  if (distance < 0) {
+    Serial.println("Invalid sensor reading.");
+    return;
+  }
+
+  // Already confirmed occupied:
+  if (confirmedOccupied) {
+
+    if (distance >= AVAILABLE_DISTANCE) {
+
+      if (vacancyCandidateStart == 0) {
+        vacancyCandidateStart = millis();
+        Serial.println("Vacancy confirmation started.");
+      }
+
+      if (millis() - vacancyCandidateStart >=
+          VACANCY_CONFIRM_MS) {
+
+        confirmedOccupied = false;
+        parkingStatus = "AVAILABLE";
+        detectionState = "IDLE";
+
+        sessionStart = 0;
+        occupancyCandidateStart = 0;
+        vacancyCandidateStart = 0;
+
+        Serial.println("Parking session ended.");
+      }
+
+    } else {
+      // The vehicle is still within the occupied zone.
+      vacancyCandidateStart = 0;
+    }
+
+    return;
+  }
+
+  // Not yet confirmed occupied:
+  if (distance <= OCCUPIED_DISTANCE) {
+
+    if (occupancyCandidateStart == 0) {
+      occupancyCandidateStart = millis();
+      detectionState = "PENDING";
+
+      Serial.println("Occupancy confirmation started.");
+    }
+
+    if (timeSynced &&
+        millis() - occupancyCandidateStart >=
+        OCCUPANCY_CONFIRM_MS) {
+
+      confirmedOccupied = true;
+      parkingStatus = "OCCUPIED";
+      detectionState = "CONFIRMED";
+
+      time_t now = time(nullptr);
+      sessionStart = (long long)now * 1000LL;
+
+      Serial.println("OCCUPANCY CONFIRMED!");
+      Serial.println("Parking session started.");
+    }
+
+  } else {
+
+    // Object did not remain in the occupied zone.
+    occupancyCandidateStart = 0;
+    detectionState = "IDLE";
+    parkingStatus = "AVAILABLE";
+  }
+}
+
+// ========== FIREBASE ==========
+void sendToFirebase() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi unavailable. Upload skipped.");
+    return;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure(); // Testing only
+
+  HTTPClient https;
+  https.setTimeout(5000);
+
+  if (!https.begin(client, firebaseURL)) {
+    Serial.println("Firebase connection failed.");
+    return;
+  }
+
+  https.addHeader("Content-Type", "application/json");
+
+  String distanceValue =
+    (currentDistance >= 0)
+    ? String(currentDistance, 1)
+    : "null";
+
+  String json = "{";
+
+  json += "\"device_id\":" + String(DEVICE_ID) + ",";
+  json += "\"distance\":" + distanceValue + ",";
+  json += "\"status\":\"" + parkingStatus + "\",";
+  json += "\"detection\":\"" + detectionState + "\",";
+  json += "\"confirmed_occupied\":";
+  json += confirmedOccupied ? "true," : "false,";
+  json += "\"online\":true,";
+  json += "\"session_start\":" + String(sessionStart);
+
+  json += "}";
+
+  int response = https.PUT(json);
+
+  Serial.print("Firebase Response: ");
+  Serial.println(response);
+
+  if (response > 0) {
+    Serial.println(https.getString());
+  }
+
+  https.end();
+}
+
+// ========== SETUP ==========
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  digitalWrite(TRIG_PIN, LOW);
+
+  Serial.println("\n===== PARKSENSE SESSION TEST =====");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  Serial.print("Connecting to WiFi");
+
+  int attempts = 0;
+
+  while (WiFi.status() != WL_CONNECTED &&
+         attempts < 30) {
+
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("\nWiFi connected!");
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+
+    syncTime();
+  }
+}
+
+// ========== LOOP ==========
+void loop() {
+
+  // WiFi reconnection
+  if (WiFi.status() != WL_CONNECTED &&
+      millis() - lastWiFiAttempt >= WIFI_RECONNECT_MS) {
+
+    Serial.println("Reconnecting WiFi...");
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+
+    lastWiFiAttempt = millis();
+  }
+
+  // Synchronize clock after reconnecting
+  if (WiFi.status() == WL_CONNECTED &&
+      !timeSynced) {
+
+    syncTime();
+  }
+
+  // Read sensor
+  if (millis() - lastSensorRead >= SENSOR_INTERVAL_MS) {
+
+    lastSensorRead = millis();
+
+    currentDistance = getDistance();
+    processDistance(currentDistance);
+
+    Serial.println("--------------------------");
+
+    Serial.print("Device ID: ");
+    Serial.println(DEVICE_ID);
+
+    Serial.print("Distance: ");
+    Serial.print(currentDistance);
+    Serial.println(" cm");
+
+    Serial.print("Status: ");
+    Serial.println(parkingStatus);
+
+    Serial.print("Detection: ");
+    Serial.println(detectionState);
+
+    Serial.print("Confirmed Occupied: ");
+    Serial.println(confirmedOccupied);
+
+    if (occupancyCandidateStart != 0 &&
+        !confirmedOccupied) {
+
+      Serial.print("Confirmation seconds: ");
+      Serial.println(
+        (millis() - occupancyCandidateStart) / 1000
+      );
+    }
+
+    if (confirmedOccupied && sessionStart > 0) {
+      Serial.print("Session start (epoch ms): ");
+      Serial.println(sessionStart);
+    }
+  }
+
+  // Firebase upload
+  if (millis() - lastUpload >= UPLOAD_INTERVAL_MS) {
+
+    lastUpload = millis();
+    sendToFirebase();
+  }
 }
